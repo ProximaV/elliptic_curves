@@ -31,7 +31,7 @@ This Python module provides an implementation of Elliptic Curve Cryptography (EC
 
 ### Dependencies
 
-- **Python 3.6 or higher**
+- **Python 3.8 or higher**
 
 This module relies on Python's built-in arbitrary-precision integers (`int` type), so no external libraries are required.
 
@@ -40,7 +40,7 @@ This module relies on Python's built-in arbitrary-precision integers (`int` type
 ### Prime Field Elliptic Curves
 
 ```python
-from elliptic_curve import PrimeFieldEllipticCurve
+from elliptic_curves import PrimeFieldEllipticCurve
 
 # Define curve parameters for secp256k1
 p = int('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F', 16)
@@ -66,13 +66,13 @@ print("Q =", Q)
 ### Binary Field Elliptic Curves
 
 ```python
-from elliptic_curve import BinaryFieldEllipticCurve
+from elliptic_curves import BinaryFieldEllipticCurve
 
 # Define field and curve parameters
 m = 163
 poly_coeffs = [163, 7, 6, 3, 0]  # Irreducible polynomial for GF(2^163)
 a = 1
-b = 1
+b = 0x20a601907b8c953ca1481eb10512f78744a3205fd
 Gx = 0x3f0eba16286a2d57ea0991168d4994637e8343e36
 Gy = 0x0d51fbc6c71a0094fa2cdd545b11c5c0c797324f1
 G = (Gx, Gy)
@@ -102,7 +102,7 @@ An abstract base class that defines the common interface and methods for ellipti
 - `point_add(P, Q)`: Add two points `P` and `Q`.
 - `point_double(P)`: Double a point `P`.
 - `scalar_mult(k, P)`: Multiply a point `P` by a scalar `k`.
-- `pollards_rho(P, Q)`: Solve for `k` in `Q = k * P` using Pollard's Rho algorithm (for prime fields).
+- `pollards_rho(P, Q)`: Solve for `k` in `Q = k * P` using Pollard's Rho algorithm (for both field types).
 
 ### `PrimeFieldEllipticCurve`
 
@@ -153,7 +153,7 @@ BinaryFieldEllipticCurve(m, poly_coeffs, a, b, n=None, G=None)
 #### Prime Field Curve (secp256k1)
 
 ```python
-from elliptic_curve import PrimeFieldEllipticCurve
+from elliptic_curves import PrimeFieldEllipticCurve
 import hashlib
 import os
 
@@ -205,14 +205,14 @@ Signature valid? True
 #### Solving for the Discrete Logarithm
 
 ```python
-from elliptic_curve import PrimeFieldEllipticCurve
+from elliptic_curves import PrimeFieldEllipticCurve
 
 # Curve parameters (small example for demonstration)
 p = 9739
 a = 497
 b = 1768
 G = (1804, 5368)
-n = 9721  # Order of G
+n = 9735  # Order of G (composite)
 
 # Create the curve
 curve = PrimeFieldEllipticCurve(p=p, a=a, b=b, n=n, G=G)
@@ -253,3 +253,43 @@ This project is licensed under the MIT License.
 ---
 
 **Disclaimer**: The code provided is for educational purposes and may not be suitable for production use. Always consult security experts and use well-established libraries for cryptographic applications.
+## Correctness checks and Pollard rho
+
+Run `python -m unittest test_regressions -v` for deterministic regression tests.
+The original `tests.py` is an interactive, randomized demonstration that runs
+an expensive discrete-log search, not the regression suite.
+
+`scalar_mult(k, P)` computes integer multiplication without reducing by `n`.
+This matters for random points outside the generator subgroup. Negative scalars
+are supported. `n` means the order of the chosen generator, not automatically
+the order of every point on the curve. `test_prime_order` assumes its supplied
+order is prime; it does not establish primality.
+
+Binary curves require a nonsingular coefficient `b != 0` and an irreducible
+polynomial. Exponents must include `m` and `0`, with no duplicates; their order
+does not matter. The constructor validates irreducibility. The cofactor is
+unknown (`None`) unless explicitly supplied. `solve_y` returns all roots,
+including no roots when the trace obstruction is nonzero.
+
+Pollard rho uses randomized r-adding walks with Brent cycle detection:
+
+```python
+found_d = curve.pollards_rho(G, Q, max_steps=100000, num_subsets=16,
+                            seed=42, max_restarts=32)
+```
+
+Use the exact order of `G` as `curve.n`. The method checks `n*G = n*Q = O`,
+which is necessary but does not prove exact order or membership in `<G>`.
+It does not multiply the inputs by a cofactor. Every returned result is checked
+against the original equation. Unusable collisions trigger fresh walks;
+composite-order collisions with at most 1024 candidates are enumerated.
+`None` means the search exhausted its limits, not proof of no solution.
+`max_steps` is a total walk-transition budget across attempts; table setup,
+input checks, and candidate verification add work. `max_restarts` permits that
+many additional attempts after the initial walk. Memory is O(num_subsets).
+A seed makes experiments reproducible. This remains a generic square-root-work
+algorithm and is not practical for cryptographic-size subgroups. No performance
+speedup over the previous implementation has been benchmarked.
+
+Prime-field diagnostic output is available with `debug=True` in the constructor.
+See [REVIEW.md](REVIEW.md) for findings and remaining limitations.

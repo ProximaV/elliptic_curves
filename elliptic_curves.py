@@ -1,5 +1,6 @@
 import hashlib
 import random
+import math
 
 class EllipticCurveBase:
     def __init__(self, a, b, n):
@@ -9,7 +10,9 @@ class EllipticCurveBase:
         self.n = n
 
     def find_next_point(self, x):
-        for i in range (x,x+0x1000):
+        size = getattr(self, "p", 1 << getattr(self, "m", 1))
+        for offset in range(min(size, 0x1000)):
+            i = (x + offset) % size
             y = self.solve_y(i)
             if len(y) > 0:
                 newP= (i,y[0])
@@ -17,79 +20,74 @@ class EllipticCurveBase:
                     return newP
         return None
 
-    def pollards_rho(self, P, Q, max_steps=10000000, num_subsets=64):
+    def pollards_rho(self, P, Q, max_steps=10000000, num_subsets=64,
+                     *, seed=None, max_restarts=32):
+        """Solve Q = kP with a randomized r-adding walk and Brent cycles.
+
+        n must be the order of P (not the full curve order). max_steps
+        bounds walk transitions across all attempts; setup is additional.
+        None means the bounded search failed, not that no logarithm exists.
+        seed is for reproducible experiments, not cryptographic randomness.
         """
-        Solve for k in Q = kP using Pollard's Rho algorithm.
-        Returns k if found, or None if not found within max_steps.
-        """
-        if self.n is None:
-            raise ValueError("Curve order n must be specified for Pollard's Rho.")
-
-        # Adjust for cofactor
-        if hasattr(self, 'cofactor') and self.cofactor > 1:
-            P = self.scalar_mult(self.cofactor, P)
-            Q = self.scalar_mult(self.cofactor, Q)
-
-        def partition(P, num_subsets):
-            if P is None:
-                return 0
-            x = P[0]
-            x_int = int(x)
-            return x_int % num_subsets
-
-        # Initialize variables
-        X = P
-        a = 1
-        b = 0
-
-        Y = P
-        A = 1
-        B = 0
-
-        for i in range(1, max_steps + 1):
-            X, a, b = self._pollards_rho_step(X, a, b, P, Q, partition, num_subsets)
-            Y, A, B = self._pollards_rho_step(Y, A, B, P, Q, partition, num_subsets)
-            Y, A, B = self._pollards_rho_step(Y, A, B, P, Q, partition, num_subsets)
-
-            if X == Y:
-                r = (a - A) % self.n
-                s = (B - b) % self.n
-                if s == 0:
-                    # Retry with different parameters
-                    return None
-                try:
-                    s_inv = pow(s, -1, self.n)
-                    k = (r * s_inv) % self.n
-                    # Verify the solution
-                    if self.scalar_mult(k, P) == Q:
-                        return k
-                    else:
-                        return None
-                except ValueError:
-                    return None
+        n = self.n
+        if not isinstance(n, int) or n < 2:
+            raise ValueError("A subgroup order n >= 2 is required.")
+        if max_steps < 0 or num_subsets < 2 or max_restarts < 0:
+            raise ValueError("Invalid walk budget, subset count, or restart limit.")
+        if P is None or not self.is_on_curve(P) or not self.is_on_curve(Q):
+            raise ValueError("P must be nonidentity and both points must be on the curve.")
+        if self.scalar_mult(n, P) is not None or self.scalar_mult(n, Q) is not None:
+            raise ValueError("The supplied n does not annihilate P and Q.")
+        if Q is None:
+            return 0
+        if Q == P:
+            return 1
+        rng = random.Random(seed)
+        remaining = max_steps
+        width = ((getattr(self, 'p', 1 << getattr(self, 'm', 1))).bit_length() + 7) // 8
+        for _ in range(max_restarts + 1):
+            if remaining == 0:
+                break
+            salt = rng.getrandbits(128).to_bytes(16, 'big')
+            jumps = []
+            for _ in range(num_subsets):
+                da, db = rng.randrange(n), rng.randrange(n)
+                jump = self.point_add(self.scalar_mult(da, P), self.scalar_mult(db, Q))
+                if jump is None:
+                    da, db, jump = 1, 0, P
+                jumps.append((jump, da, db))
+            a, b = rng.randrange(n), rng.randrange(n)
+            X = self.point_add(self.scalar_mult(a, P), self.scalar_mult(b, Q))
+            anchor, A, B = X, a, b
+            power, length = 1, 0
+            while remaining:
+                encoded = b'\x00' if X is None else (b'\x01' +
+                    X[0].to_bytes(width, 'big') + X[1].to_bytes(width, 'big'))
+                subset = int.from_bytes(hashlib.blake2s(encoded, key=salt,
+                                        digest_size=8).digest(), 'big') % num_subsets
+                jump, da, db = jumps[subset]
+                X = self.point_add(X, jump)
+                a, b = (a + da) % n, (b + db) % n
+                remaining -= 1
+                length += 1
+                if X == anchor:
+                    r, t = (a - A) % n, (B - b) % n
+                    divisor = math.gcd(t, n)
+                    # Composite orders give a congruence with multiple candidates.
+                    # Bound enumeration; a fresh walk may give a better collision.
+                    if t and r % divisor == 0 and divisor <= 1024:
+                        modulus = n // divisor
+                        k0 = (r // divisor * pow(t // divisor, -1, modulus)) % modulus
+                        for j in range(divisor):
+                            k = k0 + j * modulus
+                            if self.scalar_mult(k, P) == Q:
+                                return k
+                    break
+                if length == power:
+                    anchor, A, B = X, a, b
+                    power *= 2
+                    length = 0
         return None
-
-    def _pollards_rho_step(self, P, a, b, P0, Q, partition, num_subsets):
-        if P is None:
-            return P, a, b
-
-        subset = partition(P, num_subsets)
-        if subset < num_subsets // 3:
-            # P = P + Q
-            P_new = self.point_add(P, Q)
-            a_new = a
-            b_new = (b + 1) % self.n
-        elif subset < 2 * num_subsets // 3:
-            # P = 2P
-            P_new = self.point_double(P)
-            a_new = (2 * a) % self.n
-            b_new = (2 * b) % self.n
-        else:
-            # P = P + P0
-            P_new = self.point_add(P, P0)
-            a_new = (a + 1) % self.n
-            b_new = b
-        return P_new, a_new, b_new
 
     # Common methods that can be shared or overridden by subclasses
     def is_on_curve(self, P):
@@ -102,24 +100,20 @@ class EllipticCurveBase:
         raise NotImplementedError("Must be implemented by subclass.")
 
     def scalar_mult(self, k, P):
-        """Multiply a point P by an integer k modulo n using the double-and-add algorithm."""
-        if P is None:
-            return None
-        if self.n:
-            k = k % self.n  # Reduce k modulo n
-            if k == 0:
-                return None  # Return point at infinity
-
-        result = None  # Point at infinity
-        addend = P
-
-        while k > 0:
+        """Integer multiplication without assuming P belongs to the n-subgroup."""
+        if k < 0:
+            return self.scalar_mult(-k, self.point_neg(P))
+        result = None
+        while k:
             if k & 1:
-                result = self.point_add(result, addend)
-            addend = self.point_double(addend)
+                result = self.point_add(result, P)
             k >>= 1
-
+            if k:
+                P = self.point_double(P)
         return result
+
+    def point_neg(self, P):
+        raise NotImplementedError("Must be implemented by subclass.")
 
     def solve_y(self, x):
         raise NotImplementedError("Must be implemented by subclass.")
@@ -230,25 +224,48 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
     def __init__(self, m, poly_coeffs, a, b, n=None, G=None, h=None):
         super().__init__(a, b, n)
         self.m = m
-        self.poly_coeffs = poly_coeffs  # Exponents of the irreducible polynomial
+        if not isinstance(m, int) or m < 1:
+            raise ValueError("m must be a positive integer.")
+        self.poly_coeffs = tuple(poly_coeffs)
+        if (len(set(self.poly_coeffs)) != len(self.poly_coeffs)
+                or m not in self.poly_coeffs or 0 not in self.poly_coeffs
+                or any(not isinstance(k, int) or k < 0 or k > m for k in self.poly_coeffs)):
+            raise ValueError("Polynomial exponents must be unique and include m and 0.")
+        self._modulus = sum(1 << k for k in self.poly_coeffs)
+        # Irreducibility: gcd(X^(2^i)-X, f)=1 for i<=m/2, and X^(2^m)=X.
+        x = self._reduce(2)
+        power = x
+        for i in range(1, m + 1):
+            power = self.field_mul(power, power)
+            if i <= m // 2:
+                u, v = power ^ x, self._modulus
+                while v:
+                    while u and u.bit_length() >= v.bit_length():
+                        u ^= v << (u.bit_length() - v.bit_length())
+                    u, v = v, u
+                if u != 1:
+                    raise ValueError("The field polynomial must be irreducible.")
+        if power != x:
+            raise ValueError("The field polynomial must be irreducible.")
+        self.a, self.b = self._reduce(a), self._reduce(b)
+        if self.b == 0:
+            raise ValueError("A binary curve with b=0 is singular.")
         self.n = n  # Order of the base point G
         self.G = G  # Base point
-        if h:
-            self.cofactor = h  # Cofactor
-        else:
-            self.cofactor = 2
+        if h is not None and (not isinstance(h, int) or h < 1):
+            raise ValueError("The cofactor must be a positive integer.")
+        self.cofactor = h  # Unknown unless supplied; arbitrary curves need not have h=2.
 
 
 
     def get_irreducible_poly(self):
         """Constructs the irreducible polynomial from the exponents."""
-        poly = 1 << self.m
-        for k in self.poly_coeffs[1:]:
-            poly ^= 1 << k
-        return poly
+        return self._modulus
 
     def _reduce(self, x):
         """Reduce a polynomial x modulo the irreducible polynomial."""
+        if x < 0:
+            raise ValueError("Binary polynomial representations must be nonnegative.")
         modulus = self.get_irreducible_poly()
         while x.bit_length() > self.m:
             x ^= modulus << (x.bit_length() - self.m - 1)
@@ -260,6 +277,7 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
 
     def field_mul(self, x, y):
         """Multiplication in GF(2^m) with reduction modulo the irreducible polynomial."""
+        x, y = self._reduce(x), self._reduce(y)
         result = 0
         while y:
             if y & 1:
@@ -271,7 +289,7 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
     def field_inv(self, x):
         """Multiplicative inverse in GF(2^m) using Extended Euclidean Algorithm."""
         modulus = self.get_irreducible_poly()
-        u, v = x, modulus
+        u, v = self._reduce(x), modulus
         g1, g2 = 1, 0
         while u != 0:
             if u.bit_length() < v.bit_length():
@@ -302,6 +320,8 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
         if P is None:
             return True  # Point at infinity
         x, y = P
+        if not (0 <= x < (1 << self.m) and 0 <= y < (1 << self.m)):
+            return False
         lhs = self.field_add(self.field_mul(y, y), self.field_mul(x, y))
         rhs = self.field_add(
             self.field_mul(x, self.field_mul(x, x)),
@@ -319,10 +339,9 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
         x2, y2 = Q
 
         if x1 == x2:
-            if self.field_add(y1, y2) == 0:
-                return None  # Point at infinity
-            else:
+            if y1 == y2:
                 return self.point_double(P)
+            return None  # The inverse is (x, x + y).
 
         # Compute lambda = (y1 + y2) / (x1 + x2)
         numerator = self.field_add(y1, y2)
@@ -375,62 +394,49 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
 
         return (self._reduce(x3), self._reduce(y3))
 
-    def scalar_mult(self, k, P):
-        if P is None:
-            return None
-        if self.n:
-            k = k % self.n  # Reduce k modulo n
-            if k == 0:
-                return None  # Return point at infinity
-
-        result = None  # Point at infinity
-        addend = P
-
-        while k > 0:
-            if k & 1:
-                result = self.point_add(result, addend)
-            addend = self.point_double(addend)
-            k >>= 1
-
-        return result
+    def point_neg(self, P):
+        return None if P is None else (P[0], P[0] ^ P[1])
 
     def solve_quadratic_simple(self, c):
-        """Solve y^2 + y = c in GF(2^m)."""
-        # Compute the trace of c
-        if self.trace(c) == 0:
-            # Equation has two solutions
-            y0 = self._sqrt(c)
-            y1 = self.field_add(y0, 1)
-            return [y0, y1]
-        else:
-            # No solution exists
-            return []
+        return self.solve_artin_schreier(c)
 
     def solve_artin_schreier(self, beta):
-        """
-        Solve z^2 + z + beta = 0 in GF(2^m).
-        Returns a list of solutions z.
-        """
-        if self.trace(beta) == 0:
-            # There are two solutions: z and z + 1
-            z = self._sqrt(beta)
-            if z is not None:
-                return [z, self.field_add(z, 1)]
-            else:
-                # Shouldn't happen as trace(beta) == 0 implies solutions exist
-                return []
-        else:
-            # No solution exists
+        """Solve z^2 + z = beta using half-trace or a binary linear map."""
+        beta = self._reduce(beta)
+        if self.trace(beta):
             return []
+        if self.m % 2:
+            z = self.half_trace(beta)
+        else:
+            # Cache an elimination basis for the GF(2)-linear map z -> z^2+z.
+            if not hasattr(self, '_quadratic_basis'):
+                basis = {}
+                for i in range(self.m):
+                    preimage = 1 << i
+                    value = self.field_mul(preimage, preimage) ^ preimage
+                    while value:
+                        pivot = value.bit_length() - 1
+                        if pivot not in basis:
+                            basis[pivot] = (value, preimage)
+                            break
+                        v, u = basis[pivot]
+                        value, preimage = value ^ v, preimage ^ u
+                self._quadratic_basis = basis
+            value, z = beta, 0
+            while value:
+                v, u = self._quadratic_basis[value.bit_length() - 1]
+                value, z = value ^ v, z ^ u
+        return [z, z ^ 1]
 
     def solve_quadratic(self, p, q):
         """
         Solve y^2 + p y + q = 0 in GF(2^m).
         Returns a list of solutions y.
         """
+        p, q = self._reduce(p), self._reduce(q)
         if p == 0:
             # Equation simplifies to y^2 = q
-            y = self._sqrt(q)
+            y = self.field_sqrt(q)
             if y is not None:
                 return [y]
             else:
@@ -450,8 +456,12 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
 
     def trace(self, x):
         """Compute the trace of x over GF(2), returns 0 or 1."""
-        bit_count = bin(x).count('1')
-        return bit_count % 2
+        power = self._reduce(x)
+        result = power
+        for _ in range(1, self.m):
+            power = self.field_mul(power, power)
+            result ^= power
+        return result
 
     def _sqrt(self, x):
         """Compute the square root of x in GF(2^m)."""
@@ -465,6 +475,8 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
         Compute the half-trace of 'a' in GF(2^m) when m is odd.
         Returns an element x such that x^2 + x = a.
         """
+        if self.m % 2 == 0:
+            raise ValueError("Half-trace requires odd m.")
         result = a
         power = a
         for _ in range(1, (self.m + 1) // 2):
@@ -479,51 +491,35 @@ class BinaryFieldEllipticCurve(EllipticCurveBase):
         Solve for y given x on the elliptic curve over GF(2^m).
         The curve equation is y^2 + x y = x^3 + a x^2 + b
         """
-        x = x % (1 << self.m)  # Ensure x is within GF(2^m)
-
-        # Compute c = x^3 + a x^2 + b
-        x2 = self.field_mul(x, x)  # x^2
-        x3 = self.field_mul(x, x2)  # x^3
-        ax2 = self.field_mul(self.a, x2)  # a x^2
-        c = self.field_add(x3, self.field_add(ax2, self.b))
-
-        if x == 0:
-            # When x = 0, the equation simplifies to y^2 = c
-            # So y = sqrt(c)
-            y = self._sqrt(c)
-            if y is not None:
-                return [y]
-            else:
-                return []
-        else:
-            # For m odd, use the half-trace function
-            if self.m % 2 == 1:
-                x_inv = self.field_inv(x)
-                x_inv_squared = self.field_mul(x_inv, x_inv)
-                a = self.field_mul(c, x_inv_squared)
-                z = self.half_trace(a)
-                y = self.field_mul(x, z)
-                return [y]
-            else:
-                # For m even, fall back to the previous method
-                return self.solve_quadratic(x, c)
+        x = self._reduce(x)
+        x2 = self.field_mul(x, x)
+        c = self.field_mul(x, x2) ^ self.field_mul(self.a, x2) ^ self.b
+        return self.solve_quadratic(x, c)
 
 
 
 class PrimeFieldEllipticCurve(EllipticCurveBase):
-    def __init__(self, p, a, b, n=None, G=None):
+    def __init__(self, p, a, b, n=None, G=None, *, debug=False):
         """Elliptic curve over a prime field GF(p)."""
         super().__init__(a, b, n)
+        if p <= 3 or p % 2 == 0:
+            raise ValueError("The short Weierstrass model requires an odd prime p > 3.")
+        self.debug = debug
         self.p = p
         self.G = G  # Base point in affine coordinates
         # Ensure the curve is non-singular: 4a^3 + 27b^2 ≠ 0 mod p
         if (4 * a**3 + 27 * b**2) % p == 0:
             raise ValueError("The curve is singular!")
 
+    def point_neg(self, P):
+        return None if P is None else (P[0], -P[1] % self.p)
+
     def is_on_curve(self, P):
         if P is None:
             return True  # Point at infinity
         x, y = P
+        if not (0 <= x < self.p and 0 <= y < self.p):
+            return False
         lhs = (y * y) % self.p
         rhs = (x**3 + self.a * x + self.b) % self.p
         return lhs == rhs
@@ -547,8 +543,11 @@ class PrimeFieldEllipticCurve(EllipticCurveBase):
 
         # Calculate the slope (lambda)
         inv = inverse_mod((x2 - x1) % p, p)
+        if self.debug:
+            print("inv = " + hex(inv))
         lam = ((y2 - y1) * inv) % p
-
+        if self.debug:
+            print("lam = " + hex(lam))
         x3 = (lam * lam - x1 - x2) % p
         y3 = (lam * (x1 - x3) - y1) % p
 
@@ -567,8 +566,22 @@ class PrimeFieldEllipticCurve(EllipticCurveBase):
 
         # Calculate the slope (lambda)
         inv = inverse_mod((2 * y1) % p, p)
-        lam = ((3 * x1 * x1 + self.a) * inv) % p
+        if self.debug:
+            print("point double inv =" + hex(inv))
 
+        lam = ((3 * x1 * x1 + self.a) * inv) % p
+        if self.debug:
+            print("x=" + hex(x1))
+        if self.debug:
+            print("x^2 mod p= " + hex((x1*x1) %p))
+        if self.debug:
+            print("3x^2 mod p=" + hex((3*x1*x1) %p))
+        if self.debug:
+            print("3x^2 + a mod p=" + hex(((3*x1*x1) + self.a) %p))
+        if self.debug:
+            print("3x^2 + a  * inv mod p=" + hex(((((3*x1*x1) + self.a) %p)*inv) % p))
+        if self.debug:
+            print("point double lam =" + hex(lam))
         x3 = (lam * lam - 2 * x1) % p
         y3 = (lam * (x1 - x3) - y1) % p
 
@@ -581,7 +594,7 @@ class PrimeFieldEllipticCurve(EllipticCurveBase):
         if y is None:
             return []  # No solutions
         else:
-            return [y, (-y) % self.p]  # Both square roots
+            return [y] if y == 0 else [y, (-y) % self.p]
 
 # Helper functions
 def inverse_mod(k, p):
@@ -615,6 +628,9 @@ def modular_sqrt(a, p):
 
 def tonelli_shanks(n, p):
     """Tonelli-Shanks algorithm for modular square roots."""
+    n %= p
+    if n == 0:
+        return 0
     # Check if n is a quadratic residue modulo p
     if pow(n, (p - 1) // 2, p) != 1:
         return None  # No square root exists
@@ -660,7 +676,10 @@ def tonelli_shanks(n, p):
 
 def test_prime_order(curve, G, n):
     """
-    Verify that G has prime order n on the given binary elliptic curve.
+    Check that nonidentity G is annihilated by n, assuming n is prime.
+
+    The caller must establish primality of n separately. For composite n,
+    this check proves only that the order of G divides n.
 
     :param curve: An instance of your binary elliptic curve class.
     :param G: The proposed base point on the curve (x, y).
